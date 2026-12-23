@@ -54,6 +54,7 @@ Existing v1 config entries (which stored only `host` over HTTP port `8000`) are 
 2. Open **Settings → Devices & Services → Mitsubishi ILP IR Control**.
 3. Click **Reconfigure** (or follow the automatic **Re-authenticate** prompt if the Pi is already enforcing authentication).
 4. Enter your Pi's IP/hostname, port `8443`, enable HTTPS + SSL verification, paste `ca.crt`, and enter `API_TOKEN`.
+5. *(Optional cleanup)* If an empty legacy v1 device entry (`sw_version 1.1`, 0 entities) remains under the integration, you can safely delete it from the device page; your active `climate.mitsubishi_ilp_ir_control` entity stays on the v2 device.
 
 ### Rotate your API token or change the Pi's IP address
 
