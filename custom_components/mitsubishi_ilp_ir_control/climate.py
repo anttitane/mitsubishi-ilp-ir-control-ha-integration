@@ -1,18 +1,29 @@
+"""Climate platform for Mitsubishi ILP IR Control."""
+
+from __future__ import annotations
+
 import asyncio
 import logging
 import time
-import aiohttp
-import async_timeout
+
 from homeassistant.components.climate import (
     ATTR_HVAC_MODE,
     ClimateEntity,
     ClimateEntityFeature,
     HVACMode,
 )
-from homeassistant.const import ATTR_TEMPERATURE, PRECISION_WHOLE, UnitOfTemperature
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TEMPERATURE, PRECISION_WHOLE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from .const import DOMAIN
+from homeassistant.exceptions import ConfigEntryAuthFailed
+
+from .api import (
+    MitsubishiIlpApiClient,
+    MitsubishiIlpAuthError,
+    MitsubishiIlpConnectionError,
+    MitsubishiIlpSSLError,
+)
+from .const import CONF_ENTITY_UNIQUE_ID, CONF_HOST, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,7 +43,7 @@ FAN_MODE_DISPLAY_TO_INTERNAL = {
     "Auto": "auto",
     "Low": "low",
     "Medium": "med",
-    "High": "high"
+    "High": "high",
 }
 FAN_MODE_INTERNAL_TO_DISPLAY = {v: k for k, v in FAN_MODE_DISPLAY_TO_INTERNAL.items()}
 FAN_MODE_LOOKUP = {
@@ -48,7 +59,7 @@ SWING_MODE_DISPLAY_TO_INTERNAL = {
     "Middle": "middle",
     "Middle Bottom": "middle_bottom",
     "Bottom": "bottom",
-    "Swing": "swing"
+    "Swing": "swing",
 }
 SWING_MODE_INTERNAL_TO_DISPLAY = {v: k for k, v in SWING_MODE_DISPLAY_TO_INTERNAL.items()}
 SWING_MODE_LOOKUP = {
@@ -64,7 +75,7 @@ SWING_HORIZ_MODE_DISPLAY_TO_INTERNAL = {
     "Middle": "middle",
     "Middle Right": "middle_right",
     "Right": "right",
-    "Swing": "swing"
+    "Swing": "swing",
 }
 SWING_HORIZ_MODE_INTERNAL_TO_DISPLAY = {
     v: k for k, v in SWING_HORIZ_MODE_DISPLAY_TO_INTERNAL.items()
@@ -76,23 +87,33 @@ SWING_HORIZ_MODE_LOOKUP = {
 
 
 class MitsubishiIlpIrControl(ClimateEntity):
+    """Mitsubishi ILP IR Control climate entity."""
+
     _attr_enable_turn_on_off_backwards_compatibility = False
 
-    def __init__(self, host):
-        """Initialize the air pump."""
+    def __init__(self, entry: ConfigEntry, client: MitsubishiIlpApiClient) -> None:
+        """Initialize the air pump entity."""
         _LOGGER.debug("Initializing Mitsubishi ILP IR Control entity")
-        self._host = host
+        self._entry = entry
+        self._client = client
+        self._host = entry.data[CONF_HOST]
         self._hvac_mode = HVACMode.OFF
         self._target_temperature = 21
         self._current_temperature = None
         self._attr_precision = PRECISION_WHOLE
         self._attr_target_temperature_step = 1.0
+        self._attr_min_temp = 16
+        self._attr_max_temp = 31
         self._fan_mode = "auto"
         self._swing_mode = "middle_top"
         self._swing_horizontal_mode = "middle"
         self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
-        self._attr_unique_id = f"mitsubishi_ilp_ir_control_{host}"
+        # Preserve legacy unique_id across IP migrations if present
+        self._attr_unique_id = entry.data.get(
+            CONF_ENTITY_UNIQUE_ID, f"mitsubishi_ilp_ir_control_{entry.entry_id}"
+        )
         self._attr_name = "Mitsubishi ILP IR Control"
+        self._attr_available = True
         self._debounce_task: asyncio.Task | None = None
         self._sending_command: bool = False
         self._pending_explicit_off: bool = False
@@ -104,61 +125,47 @@ class MitsubishiIlpIrControl(ClimateEntity):
     def device_info(self):
         """Return device information to link entity to a device."""
         return {
-            "identifiers": {(DOMAIN, self._host)},
+            "identifiers": {(DOMAIN, self._attr_unique_id)},
             "name": "Mitsubishi ILP IR Control",
             "manufacturer": "@anttitane",
             "model": "Smart AC",
-            "sw_version": "1.1",
+            "sw_version": "2.0.0",
         }
 
     @property
     def name(self):
-        """Return the name of the climate entity."""
         return "Mitsubishi ILP IR Control"
 
     @property
     def hvac_modes(self):
-        """Return available HVAC modes."""
         return [HVACMode.OFF, HVACMode.COOL, HVACMode.HEAT]
 
     @property
     def hvac_mode(self):
-        """Return current HVAC mode."""
         return self._hvac_mode
 
     @property
     def supported_features(self):
-        """Return supported features."""
         return SUPPORT_FLAGS
 
     @property
     def native_target_temperature(self):
-        """Return the target temperature."""
         return self._target_temperature
 
     @property
     def native_current_temperature(self):
-        """Return the current temperature."""
         return self._current_temperature
 
-    #
     # FAN MODES
-    #
     @property
     def fan_modes(self):
-        """Return the list of fan modes to show in the UI."""
         return list(FAN_MODE_DISPLAY_TO_INTERNAL.keys())
 
     @property
     def fan_mode(self):
-        """Return the *display* version of the current fan mode."""
         return FAN_MODE_INTERNAL_TO_DISPLAY.get(self._fan_mode, "Auto")
 
     async def async_set_fan_mode(self, fan_mode):
-        """
-        Translate the selected display fan mode (e.g. "Medium")
-        back to internal value ("med") for sending to controller.
-        """
         internal_fan_mode = (
             FAN_MODE_LOOKUP.get(str(fan_mode).strip().lower())
             if fan_mode is not None
@@ -170,21 +177,16 @@ class MitsubishiIlpIrControl(ClimateEntity):
         self._fan_mode = internal_fan_mode
         self._schedule_send_command()
 
-    #
     # SWING MODES (VERTICAL)
-    #
     @property
     def swing_modes(self):
-        """Return available vertical swing modes (display labels)."""
         return list(SWING_MODE_DISPLAY_TO_INTERNAL.keys())
 
     @property
     def swing_mode(self):
-        """Return the current vertical swing mode in display form."""
         return SWING_MODE_INTERNAL_TO_DISPLAY.get(self._swing_mode, "Auto")
 
     async def async_set_swing_mode(self, swing_mode):
-        """Set the vertical swing mode from display label to internal value."""
         internal_mode = (
             SWING_MODE_LOOKUP.get(str(swing_mode).strip().lower())
             if swing_mode is not None
@@ -196,21 +198,16 @@ class MitsubishiIlpIrControl(ClimateEntity):
         else:
             _LOGGER.warning("Invalid swing mode: %s", swing_mode)
 
-    #
     # SWING MODES (HORIZONTAL)
-    #
     @property
     def swing_horizontal_modes(self):
-        """Return available horizontal swing modes (display labels)."""
         return list(SWING_HORIZ_MODE_DISPLAY_TO_INTERNAL.keys())
 
     @property
     def swing_horizontal_mode(self):
-        """Return the current horizontal swing mode in display form."""
         return SWING_HORIZ_MODE_INTERNAL_TO_DISPLAY.get(self._swing_horizontal_mode, "Not Set")
 
     async def async_set_swing_horizontal_mode(self, swing_horizontal_mode):
-        """Set the horizontal swing mode from display label to internal value."""
         internal_horiz_mode = (
             SWING_HORIZ_MODE_LOOKUP.get(str(swing_horizontal_mode).strip().lower())
             if swing_horizontal_mode is not None
@@ -222,11 +219,8 @@ class MitsubishiIlpIrControl(ClimateEntity):
         else:
             _LOGGER.warning("Invalid swing horizontal mode: %s", swing_horizontal_mode)
 
-    #
     # SET TEMPERATURE / HVAC MODE
-    #
     async def async_set_temperature(self, **kwargs):
-        """Set the target temperature (and optionally HVAC mode)."""
         changed = False
         if ATTR_HVAC_MODE in kwargs:
             hvac_mode = kwargs[ATTR_HVAC_MODE]
@@ -246,7 +240,6 @@ class MitsubishiIlpIrControl(ClimateEntity):
             )
 
     async def async_set_hvac_mode(self, hvac_mode):
-        """Set the HVAC mode."""
         if hvac_mode in self.hvac_modes:
             self._hvac_mode = hvac_mode
             self._schedule_send_command(explicit_off=(hvac_mode == HVACMode.OFF))
@@ -254,25 +247,19 @@ class MitsubishiIlpIrControl(ClimateEntity):
             _LOGGER.warning("Invalid HVAC mode: %s", hvac_mode)
 
     async def async_turn_on(self):
-        """Turn the climate entity on (defaults to heat)."""
         await self.async_set_hvac_mode(HVACMode.HEAT)
 
     async def async_turn_off(self):
-        """Turn the climate entity off."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
-    #
     # COMMAND SENDER (DEBOUNCED)
-    #
     def _is_command_pending(self) -> bool:
-        """Return True if a debounced command is waiting or currently being sent."""
         return (
             (self._debounce_task is not None and not self._debounce_task.done())
             or self._sending_command
         )
 
     def _schedule_send_command(self, explicit_off: bool = False) -> None:
-        """Schedule a debounced command send so sequential script calls batch into one IR command."""
         self._last_command_time = time.monotonic()
         if explicit_off:
             self._pending_explicit_off = True
@@ -285,7 +272,6 @@ class MitsubishiIlpIrControl(ClimateEntity):
         self._debounce_task = asyncio.create_task(self._async_debounced_send())
 
     async def _async_debounced_send(self) -> None:
-        """Wait briefly for sibling service calls, then transmit a single IR command."""
         try:
             await asyncio.sleep(COMMAND_DEBOUNCE_DELAY)
         except asyncio.CancelledError:
@@ -296,7 +282,7 @@ class MitsubishiIlpIrControl(ClimateEntity):
 
         if self._hvac_mode == HVACMode.OFF and not explicit_off:
             _LOGGER.debug(
-                "Updated staged settings while HVAC mode is OFF (temp=%s, fan=%s); skipping IR send until turned on",
+                "Updated staged settings while HVAC mode is OFF (temp=%s, fan=%s); skipping IR send",
                 self._target_temperature,
                 self._fan_mode,
             )
@@ -312,101 +298,82 @@ class MitsubishiIlpIrControl(ClimateEntity):
             self._sending_command = False
             self.async_write_ha_state()
 
-    async def _async_send_command(self):
+    async def _async_send_command(self) -> None:
         """Send command to FastAPI server asynchronously."""
-        url = f"http://{self._host}:8000/air_pump/"
-        if self._hvac_mode == HVACMode.COOL:
-            url += "cool/"
-        elif self._hvac_mode == HVACMode.HEAT:
-            url += "heat/"
-        else:
-            url += "off/"
-
         data = {
             "temperature": int(round(float(self._target_temperature))),
             "fan_speed": self._fan_mode,
             "vertical_mode": self._swing_mode,
-            "horizontal_mode": self._swing_horizontal_mode
+            "horizontal_mode": self._swing_horizontal_mode,
         }
 
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.post(url, json=data) as response:
-                    response_data = await response.json()
-                    _LOGGER.info("Sent command: %s", response_data)
-            except aiohttp.ClientError as e:
-                _LOGGER.error("Error sending command: %s", e)
+        try:
+            if self._hvac_mode == HVACMode.COOL:
+                response_data = await self._client.async_send_command("cool", data)
+            elif self._hvac_mode == HVACMode.HEAT:
+                response_data = await self._client.async_send_command("heat", data)
+            else:
+                response_data = await self._client.async_turn_off()
+            self._attr_available = True
+            _LOGGER.info("Sent command: %s", response_data.get("message", response_data.get("status")))
+        except MitsubishiIlpAuthError as exc:
+            _LOGGER.error("Authentication failed while sending command: %s", exc)
+            self._attr_available = False
+            self._entry.async_start_reauth(self.hass)
+        except (MitsubishiIlpSSLError, MitsubishiIlpConnectionError) as exc:
+            _LOGGER.error("Error sending command: %s", exc)
+            self._attr_available = False
 
-    async def async_update(self):
-        """Fetch state from the backend API."""
+    async def async_update(self) -> None:
+        """Fetch state and room temperature from the backend API."""
         if self._is_command_pending():
             _LOGGER.debug("Skipping poll update because a command is pending or in flight")
             return
 
         poll_start = time.monotonic()
-        state_url = f"http://{self._host}:8000/air_pump/state/"
-        temp_url = f"http://{self._host}:8000/air_pump/room_temperature/"
-        
-        async with aiohttp.ClientSession() as session:
-            try:
-                # Get current state
-                async with session.get(state_url) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        if self._is_command_pending() or poll_start < self._last_command_time:
-                            _LOGGER.debug("Ignoring state poll result because a command occurred during poll")
-                        elif data.get("status") == "success" and data.get("details"):
-                            details = data["details"]
-                            is_off = details.get("power") is False
-                            
-                            # Update power state and mode
-                            if is_off:
-                                self._hvac_mode = HVACMode.OFF
-                            elif details.get("mode") == "cool":
-                                self._hvac_mode = HVACMode.COOL
-                            elif details.get("mode") == "heat":
-                                self._hvac_mode = HVACMode.HEAT
-                            
-                            # Update other settings when powered on or during first initialization
-                            if not is_off or not self._initialized:
-                                if details.get("temperature"):
-                                    self._target_temperature = int(round(float(details["temperature"])))
-                                
-                                if details.get("fan_speed"):
-                                    self._fan_mode = details["fan_speed"]
-                                
-                                if details.get("vertical_mode"):
-                                    self._swing_mode = details["vertical_mode"]
-                                
-                                if details.get("horizontal_mode"):
-                                    self._swing_horizontal_mode = details["horizontal_mode"]
+        try:
+            state_data = await self._client.async_get_state()
+            self._attr_available = True
 
-                            self._initialized = True
-                    else:
-                        _LOGGER.error("Failed to fetch state, status code: %s", response.status)
-                
-                # Get room temperature
-                async with session.get(temp_url) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        if data.get("status") == "success" and data.get("details"):
-                            if "temperature" in data["details"]:
-                                self._current_temperature = data["details"]["temperature"]
-                    else:
-                        _LOGGER.error("Failed to fetch temperature, status code: %s", response.status)
-            
-            except aiohttp.ClientError as e:
-                _LOGGER.error("Error fetching data from API: %s", e)
+            if self._is_command_pending() or poll_start < self._last_command_time:
+                _LOGGER.debug("Ignoring state poll result because a command occurred during poll")
+            elif state_data.get("status") == "success" and state_data.get("details"):
+                details = state_data["details"]
+                is_off = details.get("power") is False
+
+                if is_off:
+                    self._hvac_mode = HVACMode.OFF
+                elif details.get("mode") == "cool":
+                    self._hvac_mode = HVACMode.COOL
+                elif details.get("mode") == "heat":
+                    self._hvac_mode = HVACMode.HEAT
+
+                if not is_off or not self._initialized:
+                    if details.get("temperature"):
+                        self._target_temperature = int(round(float(details["temperature"])))
+                    if details.get("fan_speed"):
+                        self._fan_mode = details["fan_speed"]
+                    if details.get("vertical_mode"):
+                        self._swing_mode = details["vertical_mode"]
+                    if details.get("horizontal_mode"):
+                        self._swing_horizontal_mode = details["horizontal_mode"]
+
+                self._initialized = True
+
+            temp_data = await self._client.async_get_room_temperature()
+            if temp_data.get("status") == "success" and temp_data.get("details"):
+                if "temperature" in temp_data["details"]:
+                    self._current_temperature = temp_data["details"]["temperature"]
+        except MitsubishiIlpAuthError as exc:
+            self._attr_available = False
+            raise ConfigEntryAuthFailed("Invalid API token") from exc
+        except (MitsubishiIlpSSLError, MitsubishiIlpConnectionError) as exc:
+            self._attr_available = False
+            _LOGGER.error("Error fetching data from API: %s", exc)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
     """Set up the Mitsubishi ILP IR Control climate entity."""
-    _LOGGER.debug("async_setup_entry called for Mitsubishi ILP IR Control")
-    host = entry.data.get("host")
-    if not host:
-        _LOGGER.error("No host provided for Mitsubishi ILP IR Control entity")
-        return
-
-    entity = MitsubishiIlpIrControl(host)
-    _LOGGER.debug(f"Adding entity: {entity.name}")
+    client: MitsubishiIlpApiClient = hass.data[DOMAIN][entry.entry_id]
+    entity = MitsubishiIlpIrControl(entry, client)
     async_add_entities([entity], True)
