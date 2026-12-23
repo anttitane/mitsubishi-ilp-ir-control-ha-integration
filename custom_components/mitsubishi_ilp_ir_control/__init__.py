@@ -7,6 +7,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 
 from .api import (
     InvalidCACertError,
@@ -101,3 +102,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unloaded:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unloaded
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow removing orphaned/stale devices associated with this config entry."""
+    active_identifier = config_entry.data.get(
+        CONF_ENTITY_UNIQUE_ID, f"mitsubishi_ilp_ir_control_{config_entry.entry_id}"
+    )
+    return (DOMAIN, active_identifier) not in device_entry.identifiers
